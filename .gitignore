@@ -1,0 +1,11 @@
+# Ignore Python bytecode
+__pycache__/
+*.pyc
+
+# Ignore virtual environment
+.venv/
+
+# Ignore default log file produced by enviro_logger.py
+enviro_log.csv
+
+# You can add other local-only files or logs below

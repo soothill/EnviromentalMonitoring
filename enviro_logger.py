@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""
+enviro_logger.py
+
+Sample all available Enviro+/Pimoroni sensors periodically and log readings
+to a flat CSV file.
+
+Default sampling interval: 10 seconds (configurable via CLI).
+"""
+
+import argparse
+import csv
+import datetime as dt
+import os
+import sys
+import time
+from typing import Dict, Any, Tuple, Optional
+
+# Sensor imports
+from bme280 import BME280
+from ltr559 import LTR559
+from enviroplus import gas
+
+try:
+    from pms5003 import PMS5003, ReadTimeoutError, SerialTimeoutError
+
+    HAS_PMS = True
+except ImportError:
+    PMS5003 = None  # type: ignore
+    ReadTimeoutError = Exception  # type: ignore
+    SerialTimeoutError = Exception  # type: ignore
+    HAS_PMS = False
+
+try:
+    from enviroplus.noise import Noise
+
+    HAS_NOISE = True
+except (ImportError, OSError, Exception) as e:
+    # Noise support is optional; if its dependencies (e.g. PortAudio) are
+    # missing or misconfigured, fall back gracefully and skip noise readings.
+    sys.stderr.write(
+        f"Warning: noise support unavailable ({e}). Continuing without noise readings.\n"
+    )
+    Noise = None  # type: ignore
+    HAS_NOISE = False
+
+
+FIELDNAMES = [
+    "timestamp",
+    "temperature",
+    "pressure",
+    "humidity",
+    "light",
+    "proximity",
+    "gas_oxidising",
+    "gas_reducing",
+    "gas_nh3",
+    "pm1",
+    "pm2_5",
+    "pm10",
+    "noise",
+    "cpu_temp",
+    "error",
+]
+
+FIELD_DESCRIPTIONS = {
+    "timestamp": "Timestamp (UTC ISO-8601)",
+    "temperature": "Temperature (°C)",
+    "pressure": "Pressure (hPa)",
+    "humidity": "Humidity (% RH)",
+    "light": "Light level (lux)",
+    "proximity": "Proximity (raw)",
+    "gas_oxidising": "Gas: oxidising (kΩ)",
+    "gas_reducing": "Gas: reducing (kΩ)",
+    "gas_nh3": "Gas: NH3 (kΩ)",
+    "pm1": "PM1.0 (µg/m³)",
+    "pm2_5": "PM2.5 (µg/m³)",
+    "pm10": "PM10 (µg/m³)",
+    "noise": "Noise level (RMS, arbitrary units)",
+    "cpu_temp": "CPU temperature (°C)",
+    "error": "Errors (if any)",
+}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Log Enviro+ sensor readings to a CSV file."
+    )
+    parser.add_argument(
+        "-i",
+        "--interval",
+        type=float,
+        default=10.0,
+        help="Sampling interval in seconds (default: 10.0)",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=str,
+        default="enviro_log.csv",
+        help="Path to the output CSV log file (default: enviro_log.csv)",
+    )
+    parser.add_argument(
+        "--include-pm",
+        action="store_true",
+        help=(
+            "Include particulate matter readings from PMS5003 if available. "
+            "Ignored if PMS5003 library/hardware is not present."
+        ),
+    )
+    parser.add_argument(
+        "--echo",
+        action="store_true",
+        help="Print each logged sample to stdout in real time.",
+    )
+    parser.add_argument(
+        "--debug-noise",
+        action="store_true",
+        help=(
+            "Enable verbose debugging of microphone/noise readings. "
+            "Prints raw values/profiles from enviroplus.noise to stderr."
+        ),
+    )
+    return parser.parse_args()
+
+
+def current_iso_timestamp() -> str:
+    """Return current UTC time in ISO 8601 format."""
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def read_cpu_temp() -> Optional[float]:
+    """
+    Read CPU temperature (in degrees C) from the standard Raspberry Pi path.
+
+    Returns None if unavailable.
+    """
+    path = "/sys/class/thermal/thermal_zone0/temp"
+    try:
+        with open(path, "r") as f:
+            raw = f.read().strip()
+        millideg = int(raw)
+        return millideg / 1000.0
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+
+
+def ensure_i2c_available() -> None:
+    """
+    Ensure that the I2C device node exists.
+
+    If /dev/i2c-1 is missing, provide a clear error message instead of a
+    low-level FileNotFoundError from smbus2.
+    """
+    i2c_dev = "/dev/i2c-1"
+    if not os.path.exists(i2c_dev):
+        raise RuntimeError(
+            f"I2C device {i2c_dev} not found. Enable I2C in raspi-config and reboot, "
+            "or ensure you are running on compatible Raspberry Pi hardware."
+        )
+
+
+def init_sensors(
+    include_pm: bool,
+) -> Tuple[BME280, LTR559, Any, Optional[Any], Optional[Any]]:
+    """
+    Initialize sensors and return instances.
+
+    Returns:
+        (bme280, ltr559, gas_sensor_module, pms_instance_or_None, noise_sensor_or_None)
+
+    If include_pm is True, this will validate that PMS5003 support is available
+    and that the sensor responds to an initial read. Any failure results in a
+    RuntimeError with a clear message.
+    """
+    bme280 = BME280()
+    ltr = LTR559()
+    gas_sensor = gas  # module that exposes read_all()
+
+    pms: Optional[Any] = None
+    if include_pm:
+        # Check that the PMS5003 library is actually available
+        if not HAS_PMS or PMS5003 is None:
+            raise RuntimeError(
+                "PMS5003 support was requested via --include-pm, but the pms5003 "
+                "library is not available in this Python environment. "
+                "Ensure 'enviroplus' (and thus 'pms5003') is installed in the same "
+                "virtual environment that is running this script."
+            )
+
+        # Try to initialise the sensor
+        try:
+            pms = PMS5003()
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to initialise PMS5003 sensor after --include-pm was "
+                f"requested: {e!r}"
+            )
+
+        # Perform a simple test read to verify communication
+        try:
+            _ = pms.read()
+        except (ReadTimeoutError, SerialTimeoutError) as e:
+            raise RuntimeError(
+                "PMS5003 sensor did not respond correctly during initial test read "
+                "after --include-pm was requested. Check wiring, power and that the "
+                "sensor is connected to the correct UART port. "
+                f"Underlying error: {e!r}"
+            )
+        except Exception as e:
+            raise RuntimeError(
+                "Unexpected error while communicating with PMS5003 sensor during "
+                f"initial test read: {e!r}"
+            )
+
+    noise_sensor: Optional[Any] = None
+    if HAS_NOISE and Noise is not None:
+        try:
+            noise_sensor = Noise()
+        except Exception:
+            noise_sensor = None
+
+    return bme280, ltr, gas_sensor, pms, noise_sensor
+
+
+def preflight_sensors(
+    bme280: BME280,
+    ltr: LTR559,
+    gas_sensor: Any,
+    pms: Optional[Any],
+    noise_sensor: Optional[Any],
+    include_pm: bool,
+) -> None:
+    """
+    Perform a simple preflight check against all configured hardware.
+
+    Raises RuntimeError if any *required* sensor is unavailable or fails
+    a basic read. Noise / microphone is also treated as required: the
+    preflight will fail if it is unavailable or cannot produce audio data.
+    """
+    fatal_errors = []
+    warnings = []
+
+    # BME280
+    try:
+        _ = bme280.get_temperature()
+        _ = bme280.get_pressure()
+        _ = bme280.get_humidity()
+    except Exception as e:  # pragma: no cover - hardware dependent
+        fatal_errors.append(
+            f"BME280: failed to read temperature/pressure/humidity: {e!r}"
+        )
+
+    # LTR-559
+    try:
+        _ = ltr.get_lux()
+        _ = ltr.get_proximity()
+    except Exception as e:  # pragma: no cover - hardware dependent
+        fatal_errors.append(f"LTR559: failed to read light/proximity: {e!r}")
+
+    # Gas sensor
+    try:
+        _ = gas_sensor.read_all()
+    except Exception as e:  # pragma: no cover - hardware dependent
+        fatal_errors.append(f"Gas sensor: failed to read gas values: {e!r}")
+
+    # PMS5003 if requested
+    if include_pm:
+        if pms is None:
+            fatal_errors.append(
+                "PMS5003: --include-pm was requested but no PMS5003 instance is available."
+            )
+        else:
+            try:
+                _ = pms.read()
+            except Exception as e:  # pragma: no cover - hardware dependent
+                fatal_errors.append(
+                    "PMS5003: sensor initialised but failed a basic read during preflight: "
+                    f"{e!r}"
+                )
+
+    # Noise / microphone (now treated as required)
+    if noise_sensor is None:
+        fatal_errors.append(
+            "Noise / microphone: enviroplus.noise could not be imported or Noise() "
+            "failed to initialise. Sound level readings are required for this "
+            "logger. Ensure you have run 'make install' so that the 'enviroplus' "
+            "package (and its PortAudio dependencies) are installed, and that the "
+            "I2S microphone overlays (adau7002-simple, i2s-mmap, dtparam=audio=off) "
+            "are present in /boot/firmware/config.txt as configured by 'make configure-pi'."
+        )
+    else:
+        try:
+            scalar = _read_noise_scalar(noise_sensor, debug_noise=False)
+            if scalar is None:
+                raise RuntimeError("Noise preflight probe returned no usable data")
+        except Exception as e:  # pragma: no cover - hardware dependent
+            fatal_errors.append(
+                "Noise / microphone: Noise() initialised but failed to produce audio "
+                "data during preflight. Check I2S microphone configuration "
+                "(adau7002-simple / i2s-mmap overlays, dtparam=audio=off), verify that "
+                "no other process is using the audio device (e.g. arecord/aplay), and "
+                f"that the microphone is connected correctly. Underlying error: {e!r}"
+            )
+
+    if warnings:
+        sys.stderr.write("Preflight warnings:\n")
+        for w in warnings:
+            sys.stderr.write(f"  - {w}\n")
+
+    if fatal_errors:
+        message_lines = ["Preflight check failed; required sensors are not available:"]
+        for err in fatal_errors:
+            message_lines.append(f"  - {err}")
+        raise RuntimeError("\n".join(message_lines))
+
+
+def _read_noise_scalar(noise_sensor: Any, debug_noise: bool = False) -> Optional[float]:
+    """
+    Read noise from a Noise() instance and collapse it to a single scalar.
+
+    This helper understands several enviroplus.noise APIs:
+    - get_rms()
+    - get_amplitude()
+    - get_noise_profile()  -> dict with magnitude/magnitudes arrays
+    - get_amplitudes_at_frequency_ranges()
+
+    If debug_noise is True, raw values/profiles and the derived scalar are
+    printed to stderr so you can confirm that the microphone is producing data.
+    """
+    source = "unknown"
+    raw: Any = None
+
+    # Simple scalar style APIs
+    if hasattr(noise_sensor, "get_rms"):
+        source = "get_rms"
+        raw = noise_sensor.get_rms()
+    elif hasattr(noise_sensor, "get_amplitude"):
+        source = "get_amplitude"
+        raw = noise_sensor.get_amplitude()
+    # Profile-based API
+    elif hasattr(noise_sensor, "get_noise_profile"):
+        source = "get_noise_profile"
+        profile = noise_sensor.get_noise_profile()
+        raw = profile
+        mags = None
+        if isinstance(profile, dict):
+            mags = profile.get("magnitude") or profile.get("magnitudes")
+        else:
+            mags = profile
+
+        scalar: Optional[float] = None
+        if mags is not None:
+            try:
+                if isinstance(mags, dict):
+                    iterable = mags.values()
+                else:
+                    iterable = mags
+                scalar = max(abs(float(v)) for v in iterable)
+            except Exception:
+                scalar = None
+
+        if debug_noise:
+            if isinstance(profile, dict):
+                keys = list(profile.keys())
+            else:
+                keys = [type(profile).__name__]
+            sys.stderr.write(
+                f"Noise debug ({source}): profile keys={keys}, "
+                f"derived scalar={scalar!r}\n"
+            )
+        return scalar
+    # Band-based API
+    elif hasattr(noise_sensor, "get_amplitudes_at_frequency_ranges"):
+        source = "get_amplitudes_at_frequency_ranges"
+        bands = noise_sensor.get_amplitudes_at_frequency_ranges()
+        raw = bands
+        scalar = None
+        if isinstance(bands, dict) and bands:
+            try:
+                scalar = max(abs(float(v)) for v in bands.values())
+            except Exception:
+                scalar = None
+        else:
+            try:
+                if isinstance(bands, (list, tuple, set)):
+                    scalar = max(abs(float(v)) for v in bands)
+                else:
+                    scalar = float(bands)
+            except Exception:
+                scalar = None
+        if debug_noise:
+            sys.stderr.write(
+                f"Noise debug ({source}): bands={repr(bands)[:200]} -> scalar={scalar!r}\n"
+            )
+        return scalar
+    else:
+        getter = getattr(noise_sensor, "noise", None)
+        source = "noise_attr"
+        raw = getter() if callable(getter) else getter
+
+    if debug_noise:
+        sys.stderr.write(f"Noise debug ({source}): raw={repr(raw)[:200]}\n")
+
+    if raw is None:
+        return None
+
+    # If raw is already scalar-like, try coercing to float
+    try:
+        return float(raw)
+    except Exception:
+        # If it's a dict/sequence, reduce to max(|value|)
+        try:
+            if isinstance(raw, dict):
+                iterable = raw.values()
+            else:
+                iterable = raw
+            return max(abs(float(v)) for v in iterable)
+        except Exception:
+            return None
+
+
+def open_log_file(path: str) -> Tuple[Any, csv.DictWriter]:
+    """
+    Open CSV log file for appending, creating and writing header if needed.
+
+    Returns:
+        (file_handle, csv.DictWriter instance)
+    """
+    file_exists = os.path.exists(path)
+    needs_header = (not file_exists) or (os.path.getsize(path) == 0)
+
+    f = open(path, "a", newline="")
+    writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
+
+    if needs_header:
+        writer.writeheader()
+        f.flush()
+
+    return f, writer
+
+
+def read_all_sensors(
+    bme280: BME280,
+    ltr: LTR559,
+    gas_sensor: Any,
+    pms: Optional[Any] = None,
+    noise_sensor: Optional[Any] = None,
+    debug_noise: bool = False,
+) -> Dict[str, Any]:
+    """
+    Read all available sensors and return a dict suitable for CSV logging.
+    """
+    sample: Dict[str, Any] = {
+        "timestamp": current_iso_timestamp(),
+        "temperature": None,
+        "pressure": None,
+        "humidity": None,
+        "light": None,
+        "proximity": None,
+        "gas_oxidising": None,
+        "gas_reducing": None,
+        "gas_nh3": None,
+        "pm1": None,
+        "pm2_5": None,
+        "pm10": None,
+        "noise": None,
+        "cpu_temp": None,
+        "error": "",
+    }
+
+    errors = []
+
+    # BME280
+    try:
+        sample["temperature"] = bme280.get_temperature()
+        sample["pressure"] = bme280.get_pressure()
+        sample["humidity"] = bme280.get_humidity()
+    except Exception as e:  # pragma: no cover - hardware dependent
+        errors.append(f"bme280:{e!r}")
+
+    # LTR-559
+    try:
+        sample["light"] = ltr.get_lux()
+        sample["proximity"] = ltr.get_proximity()
+    except Exception as e:  # pragma: no cover - hardware dependent
+        errors.append(f"ltr559:{e!r}")
+
+    # Gas sensor
+    try:
+        gas_data = gas_sensor.read_all()
+        sample["gas_oxidising"] = getattr(gas_data, "oxidising", None)
+        sample["gas_reducing"] = getattr(gas_data, "reducing", None)
+        sample["gas_nh3"] = getattr(gas_data, "nh3", None)
+    except Exception as e:  # pragma: no cover - hardware dependent
+        errors.append(f"gas:{e!r}")
+
+    # CPU temperature
+    try:
+        sample["cpu_temp"] = read_cpu_temp()
+    except Exception as e:  # pragma: no cover
+        errors.append(f"cpu_temp:{e!r}")
+
+    # Noise sensor (optional but preflight enforces presence if enabled)
+    if noise_sensor is not None:
+        try:
+            sample["noise"] = _read_noise_scalar(noise_sensor, debug_noise=debug_noise)
+        except Exception as e:  # pragma: no cover - hardware dependent
+            errors.append(f"noise:{e!r}")
+
+    # PMS5003 (optional)
+    if pms is not None:
+        try:
+            pm = pms.read()
+            sample["pm1"] = pm.pm_ug_per_m3(1.0)
+            sample["pm2_5"] = pm.pm_ug_per_m3(2.5)
+            sample["pm10"] = pm.pm_ug_per_m3(10)
+        except (ReadTimeoutError, SerialTimeoutError, Exception) as e:  # pragma: no cover
+            errors.append(f"pms5003:{e!r}")
+
+    sample["error"] = ";".join(errors)
+    return sample
+
+
+def write_sample(writer: csv.DictWriter, sample: Dict[str, Any], fh: Any) -> None:
+    """
+    Write one sample dict to CSV and flush to disk.
+    """
+    # DictWriter handles None -> empty field automatically.
+    writer.writerow(sample)
+    fh.flush()
+
+
+def sample_to_csv_line(sample: Dict[str, Any]) -> str:
+    """
+    Convert a sample dict into a CSV line matching FIELDNAMES order.
+
+    Useful if you want console output that mirrors the structure of the log file.
+    """
+    values = []
+    for key in FIELDNAMES:
+        value = sample.get(key)
+        values.append("" if value is None else str(value))
+    return ",".join(values)
+
+
+def _format_display_value(value: Any) -> str:
+    """
+    Format a value for display in the --echo table.
+
+    - Numeric values are rounded *down* to 1 decimal place.
+    - Other types are converted to string unchanged.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        # Round down to 1 decimal place
+        sign = -1 if value < 0 else 1
+        v = abs(float(value))
+        floored = (int(v * 10)) / 10.0
+        return f"{sign * floored:.1f}"
+    return str(value)
+
+
+def print_sample_table(sample: Dict[str, Any]) -> None:
+    """
+    Print a human-friendly table of all fields for a single sample.
+
+    Each line shows a descriptive label and the corresponding value, so you can
+    easily see what each number refers to when using --echo.
+    """
+    # Determine a reasonable column width for descriptions
+    desc_width = max(len(desc) for desc in FIELD_DESCRIPTIONS.values())
+    print("-" * (desc_width + 32))
+    for key in FIELDNAMES:
+        desc = FIELD_DESCRIPTIONS.get(key, key)
+        value = sample.get(key)
+        text = _format_display_value(value)
+        print(f"{desc:<{desc_width}} : {text}")
+    print("-" * (desc_width + 32))
+
+
+def main() -> None:
+    args = parse_args()
+
+    try:
+        ensure_i2c_available()
+    except RuntimeError as e:
+        print(e)
+        sys.exit(1)
+
+    try:
+        bme280, ltr, gas_sensor, pms, noise_sensor = init_sensors(args.include_pm)
+        preflight_sensors(
+            bme280,
+            ltr,
+            gas_sensor,
+            pms,
+            noise_sensor,
+            include_pm=args.include_pm,
+        )
+    except RuntimeError as e:
+        # Provide a clear message for PMS5003 / --include-pm, preflight failures and
+        # any other sensor initialisation problems.
+        print(e)
+        sys.exit(1)
+    fh, writer = open_log_file(args.output)
+
+    interval = float(args.interval)
+    if interval <= 0:
+        raise ValueError("Sampling interval must be positive")
+
+    next_time = time.time()
+
+    try:
+        while True:
+            next_time += interval
+            sample = read_all_sensors(
+                bme280,
+                ltr,
+                gas_sensor,
+                pms,
+                noise_sensor,
+                debug_noise=args.debug_noise,
+            )
+            write_sample(writer, sample, fh)
+
+            if args.echo:
+                print_sample_table(sample)
+
+            sleep_time = next_time - time.time()
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+            else:
+                # If we're behind schedule, reset baseline to now
+                next_time = time.time()
+    except KeyboardInterrupt:
+        # Graceful shutdown on Ctrl+C
+        pass
+    finally:
+        fh.close()
+
+
+if __name__ == "__main__":
+    main()

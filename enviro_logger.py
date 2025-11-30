@@ -958,23 +958,30 @@ def main() -> None:
 
     # InfluxDB test mode: verify connectivity and exit
     if getattr(args, "test_influx", False):
-        if influx_cfg is None:
+        if not influx_enabled:
             _log_failure(
-                "InfluxDB test requested, but influx_enabled is false in config.",
+                "InfluxDB test requested but influx_enabled is false in config; "
+                "proceeding with test using current Influx settings.",
                 syslog_logger,
             )
-            sys.exit(1)
         test_sample: Dict[str, Any] = {
             "timestamp": current_iso_timestamp(),
             "test_value": 1.0,
         }
-        if _write_sample_influx(test_sample, influx_cfg, syslog_logger):
+        line = _format_influx_line(
+            test_sample,
+            measurement=influx_measurement,
+            tags=influx_tags,
+        )
+        if line is None:
+            print("InfluxDB test: nothing to send (no numeric fields).")
+            sys.exit(0)
+        if _send_influx_lines([line], influx_write_url, influx_token, syslog_logger):
             print("InfluxDB test write succeeded.")
             sys.exit(0)
         else:
             _log_failure(
-                "InfluxDB test write failed; sample buffered locally. "
-                "Check InfluxDB URL, token, and network.",
+                "InfluxDB test write failed. Check InfluxDB URL, token, and network.",
                 syslog_logger,
             )
             sys.exit(1)
@@ -1037,7 +1044,7 @@ def main() -> None:
 
             write_sample(writer, sample, fh)
 
-            if influx_cfg is not None:
+            if influx_enabled:
                 _write_sample_influx(sample, influx_cfg, syslog_logger)
 
             if echo:
@@ -1064,7 +1071,7 @@ def main() -> None:
 
                 write_sample(writer, sample, fh)
 
-                if influx_cfg is not None:
+                if influx_enabled:
                     _write_sample_influx(sample, influx_cfg, syslog_logger)
 
                 if echo:

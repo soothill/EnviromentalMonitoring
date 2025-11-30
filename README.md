@@ -68,7 +68,7 @@ make run ARGS="--include-pm --echo"
 Examples:
 
 ```bash
-# Default 10s interval, log to enviro_log.csv
+# Default 60s interval, log to enviro_log.csv
 make run
 
 # 5-second interval, no PMS5003
@@ -109,7 +109,7 @@ The `[enviro]` section currently supports:
 
 ```ini
 [enviro]
-interval = 10.0           # default sampling interval (seconds)
+interval = 60.0           # default sampling interval (seconds)
 output = enviro_log.csv   # default CSV output path
 
 include_pm = true         # default PMS5003 behaviour (can be turned off by config/CLI)

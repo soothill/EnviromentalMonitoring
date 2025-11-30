@@ -19,7 +19,7 @@ CONFIG_TXT ?= /boot/firmware/config.txt
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install install-system install-python run configure-pi
+.PHONY: help install install-system install-python run configure-pi install-systemd
 
 help:
 	@echo "Enviro+ Environment Logger - Makefile Help"
@@ -40,6 +40,7 @@ help:
 	@echo "  install-system         Install system-level packages using apt"
 	@echo "  install-python         Create .venv and install Python packages with pip"
 	@echo "  configure-pi           Configure Raspberry Pi: enable I2C, SPI, serial (PMS5003), add dtoverlay"
+	@echo "  install-systemd        Install and enable systemd oneshot service + timer (5 min interval)"
 	@echo "  run                    Run enviro_logger.py (honours ARGS variable)"
 	@echo ""
 	@echo "Options (enviro_logger.py CLI):"
@@ -84,12 +85,54 @@ install-python:
 	# Main Enviro+ library (pulls in bme280, ltr559, pms5003, etc.)
 	.venv/bin/pip install enviroplus
 
+install-systemd:
+	@echo "Installing systemd oneshot service and timer (requires sudo)..."
+	@if [ ! -f "systemd/enviro-logger-oneshot.service" ] || [ ! -f "systemd/enviro-logger-oneshot.timer" ]; then \
+		echo "Error: systemd unit files not found in ./systemd"; \
+		exit 1; \
+	fi
+	sudo cp systemd/enviro-logger-oneshot.service /etc/systemd/system/
+	sudo cp systemd/enviro-logger-oneshot.timer /etc/systemd/system/
+	sudo systemctl daemon-reload
+	sudo systemctl enable --now enviro-logger-oneshot.timer
+	@echo "Systemd oneshot timer installed and enabled (runs every 5 minutes)."
+
 configure-pi:
 	@echo "Configuring Raspberry Pi interfaces (requires sudo)..."
 	@echo "Enabling I2C..."
 	sudo raspi-config nonint do_i2c 0 || true
 	@echo "Enabling SPI..."
 	sudo raspi-config nonint do_spi 0 || true
+	@echo "Ensuring dtparam=i2c_arm=on in $(CONFIG_TXT)..."
+	@if [ -f "$(CONFIG_TXT)" ]; then \
+		if ! grep -q '^dtparam=i2c_arm=on' "$(CONFIG_TXT)"; then \
+			echo 'dtparam=i2c_arm=on' | sudo tee -a "$(CONFIG_TXT)"; \
+		else \
+			echo "dtparam=i2c_arm=on already present in $(CONFIG_TXT)"; \
+		fi; \
+	else \
+		echo "Warning: $(CONFIG_TXT) not found; please add 'dtparam=i2c_arm=on' manually."; \
+	fi
+	@echo "Ensuring dtparam=i2s=on in $(CONFIG_TXT)..."
+	@if [ -f "$(CONFIG_TXT)" ]; then \
+		if ! grep -q '^dtparam=i2s=on' "$(CONFIG_TXT)"; then \
+			echo 'dtparam=i2s=on' | sudo tee -a "$(CONFIG_TXT)"; \
+		else \
+			echo "dtparam=i2s=on already present in $(CONFIG_TXT)"; \
+		fi; \
+	else \
+		echo "Warning: $(CONFIG_TXT) not found; please add 'dtparam=i2s=on' manually."; \
+	fi
+	@echo "Ensuring dtparam=spi=on in $(CONFIG_TXT)..."
+	@if [ -f "$(CONFIG_TXT)" ]; then \
+		if ! grep -q '^dtparam=spi=on' "$(CONFIG_TXT)"; then \
+			echo 'dtparam=spi=on' | sudo tee -a "$(CONFIG_TXT)"; \
+		else \
+			echo "dtparam=spi=on already present in $(CONFIG_TXT)"; \
+		fi; \
+	else \
+		echo "Warning: $(CONFIG_TXT) not found; please add 'dtparam=spi=on' manually."; \
+	fi
 	@echo "Enabling serial hardware (Bookworm)..."
 	sudo raspi-config nonint do_serial_hw 0 || true
 	@echo "Disabling serial console..."
@@ -104,15 +147,25 @@ configure-pi:
 	else \
 		echo "Warning: $(CONFIG_TXT) not found; please add 'dtoverlay=pi3-miniuart-bt' manually."; \
 	fi
-	@echo "Ensuring dtoverlay=adau7002-simple in $(CONFIG_TXT)..."
+	@echo "Ensuring dtoverlay=pi3-miniuart-bt in $(CONFIG_TXT)..."
 	@if [ -f "$(CONFIG_TXT)" ]; then \
-		if ! grep -q '^dtoverlay=adau7002-simple' "$(CONFIG_TXT)"; then \
-			echo 'dtoverlay=adau7002-simple' | sudo tee -a "$(CONFIG_TXT)"; \
+		if ! grep -q '^dtoverlay=pi3-miniuart-bt' "$(CONFIG_TXT)"; then \
+			echo 'dtoverlay=pi3-miniuart-bt' | sudo tee -a "$(CONFIG_TXT)"; \
 		else \
-			echo "dtoverlay=adau7002-simple already present in $(CONFIG_TXT)"; \
+			echo "dtoverlay=pi3-miniuart-bt already present in $(CONFIG_TXT)"; \
 		fi; \
 	else \
-		echo "Warning: $(CONFIG_TXT) not found; please add 'dtoverlay=adau7002-simple' manually."; \
+		echo "Warning: $(CONFIG_TXT) not found; please add 'dtoverlay=pi3-miniuart-bt' manually."; \
+	fi
+	@echo "Ensuring dtoverlay=adau7002-simple,card-name=EnviroMic in $(CONFIG_TXT)..."
+	@if [ -f "$(CONFIG_TXT)" ]; then \
+		if ! grep -q '^dtoverlay=adau7002-simple,card-name=EnviroMic' "$(CONFIG_TXT)"; then \
+			echo 'dtoverlay=adau7002-simple,card-name=EnviroMic' | sudo tee -a "$(CONFIG_TXT)"; \
+		else \
+			echo "dtoverlay=adau7002-simple,card-name=EnviroMic already present in $(CONFIG_TXT)"; \
+		fi; \
+	else \
+		echo "Warning: $(CONFIG_TXT) not found; please add 'dtoverlay=adau7002-simple,card-name=EnviroMic' manually."; \
 	fi
 	@echo "Ensuring dtoverlay=i2s-mmap in $(CONFIG_TXT)..."
 	@if [ -f "$(CONFIG_TXT)" ]; then \

@@ -5,16 +5,21 @@ enviro_logger.py
 Sample all available Enviro+/Pimoroni sensors periodically and log readings
 to a flat CSV file.
 
-Default sampling interval: 10 seconds (configurable via CLI).
+Default sampling interval: 60 seconds (configurable via CLI).
 """
 
 import argparse
+import configparser
 import csv
 import datetime as dt
+import logging
 import os
 import sys
 import time
-from typing import Dict, Any, Tuple, Optional
+import urllib.error
+import urllib.request
+from logging.handlers import SysLogHandler
+from typing import Dict, Any, Tuple, Optional, List
 
 # Sensor imports
 from bme280 import BME280
@@ -81,6 +86,278 @@ FIELD_DESCRIPTIONS = {
     "error": "Errors (if any)",
 }
 
+CONFIG_SAMPLE_PATH = "enviro_config.sample.ini"
+CONFIG_LOCAL_PATH = "enviro_config.ini"
+
+
+def load_enviro_config() -> configparser.SectionProxy:
+    """
+    Load configuration from enviro_config.sample.ini and enviro_config.ini.
+
+    Values from enviro_config.ini override the sample. If no [enviro] section
+    exists, an empty one is returned so callers can still use .get() with
+    fallbacks.
+    """
+    cfg = configparser.ConfigParser()
+    here = os.path.abspath(os.path.dirname(__file__))
+    sample_path = os.path.join(here, CONFIG_SAMPLE_PATH)
+    local_path = os.path.join(here, CONFIG_LOCAL_PATH)
+
+    cfg.read([sample_path, local_path])
+
+    if "enviro" not in cfg:
+        cfg["enviro"] = {}
+
+    return cfg["enviro"]
+
+
+def build_syslog_logger(section: configparser.SectionProxy) -> Optional[logging.Logger]:
+    """
+    Build and return a syslog logger based on configuration, or None if
+    syslog is disabled.
+    """
+    enabled = section.getboolean("syslog_enabled", fallback=False)
+    if not enabled:
+        return None
+
+    address_str = section.get("syslog_address", fallback="/dev/log")
+    if ":" in address_str and not address_str.startswith("/"):
+        host, _, port_str = address_str.partition(":")
+        try:
+            port = int(port_str)
+        except (TypeError, ValueError):
+            port = 514
+        address: Any = (host, port)
+    else:
+        address = address_str
+
+    facility_name = section.get("syslog_facility", fallback="user").upper()
+    facility = getattr(SysLogHandler, f"LOG_{facility_name}", SysLogHandler.LOG_USER)
+
+    tag = section.get("syslog_tag", fallback="enviro_logger")
+
+    logger = logging.getLogger(tag)
+    logger.setLevel(logging.INFO)
+
+    # Avoid adding duplicate handlers if build_syslog_logger is called multiple times.
+    logger.handlers.clear()
+
+    handler = SysLogHandler(address=address, facility=facility)
+    formatter = logging.Formatter(f"{tag}: %(levelname)s: %(message)s")
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
+    logger.propagate = False
+
+    return logger
+
+
+def _log_failure(msg: str, logger: Optional[logging.Logger]) -> None:
+    """
+    Log a failure message to stderr and, if configured, to syslog.
+    """
+    sys.stderr.write(msg.rstrip() + "\n")
+    if logger is not None:
+        logger.error(msg)
+
+
+def _escape_influx(s: str) -> str:
+    """Escape measurement, tag or field keys for InfluxDB line protocol."""
+    return (
+        s.replace("\\", "\\\\")
+        .replace(" ", "\\ ")
+        .replace(",", "\\,")
+        .replace("=", "\\=")
+    )
+
+
+def _parse_influx_tags(tags_str: str) -> Dict[str, str]:
+    """
+    Parse a comma-separated list of key=value pairs into a dict for InfluxDB tags.
+    """
+    tags: Dict[str, str] = {}
+    for part in tags_str.split(","):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key:
+            tags[key] = value
+    return tags
+
+
+def _format_influx_line(
+    sample: Dict[str, Any], measurement: str, tags: Dict[str, str]
+) -> Optional[str]:
+    """
+    Convert a sample dict into a single InfluxDB line protocol record.
+
+    - Uses 'measurement' as the measurement name.
+    - Applies static tags from 'tags'.
+    - Includes numeric sample fields as Influx fields.
+    - Uses sample["timestamp"] (ISO-8601) as the point timestamp if available.
+    """
+    # Measurement + tags
+    line = _escape_influx(measurement)
+    for t_key, t_val in sorted(tags.items()):
+        line += f",{_escape_influx(t_key)}={_escape_influx(t_val)}"
+
+    # Fields
+    field_parts: List[str] = []
+    for key, value in sample.items():
+        if key in ("timestamp", "error"):
+            continue
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            # Represent booleans as integers 0/1
+            v = 1 if value else 0
+            field_parts.append(f"{_escape_influx(key)}={v}i")
+        elif isinstance(value, int):
+            field_parts.append(f"{_escape_influx(key)}={value}i")
+        elif isinstance(value, float):
+            field_parts.append(f"{_escape_influx(key)}={value}")
+        else:
+            # Skip non-numeric fields to avoid quoting complexity
+            continue
+
+    if not field_parts:
+        return None
+
+    line += " " + ",".join(field_parts)
+
+    # Timestamp (nanoseconds since epoch), if available
+    ts_str = sample.get("timestamp")
+    if ts_str:
+        try:
+            dt_obj = dt.datetime.fromisoformat(ts_str)
+            epoch_ns = int(dt_obj.timestamp() * 1_000_000_000)
+            line += f" {epoch_ns}"
+        except Exception:
+            # If parsing fails, let InfluxDB assign server-side time
+            pass
+
+    return line
+
+
+def _send_influx_lines(
+    lines: List[str], write_url: str, token: str, logger: Optional[logging.Logger]
+) -> bool:
+    """
+    Send one or more line protocol records to InfluxDB.
+
+    Returns True on success, False on any failure.
+    """
+    if not lines:
+        return True
+
+    body = "\n".join(lines).encode("utf-8")
+    req = urllib.request.Request(write_url, data=body, method="POST")
+    req.add_header("Content-Type", "text/plain; charset=utf-8")
+    if token:
+        req.add_header("Authorization", f"Token {token}")
+
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            status = getattr(resp, "status", 204)
+            if 200 <= status < 300:
+                return True
+            msg = f"InfluxDB write failed with HTTP status {status}"
+            _log_failure(msg, logger)
+            return False
+    except urllib.error.URLError as e:
+        _log_failure(f"InfluxDB write error: {e!r}", logger)
+        return False
+
+
+def _buffer_influx_lines(
+    buffer_path: str,
+    max_entries: int,
+    new_lines: List[str],
+    logger: Optional[logging.Logger],
+) -> None:
+    """
+    Append lines to the local buffer file, enforcing a maximum number of entries
+    if max_entries is > 0. If max_entries is 0 or negative, the buffer is
+    allowed to grow without limit.
+    """
+    dir_name = os.path.dirname(buffer_path)
+    if dir_name:
+        try:
+            os.makedirs(dir_name, exist_ok=True)
+        except Exception:
+            # If the directory cannot be created, fall back to current directory
+            buffer_path = os.path.basename(buffer_path)
+
+    try:
+        with open(buffer_path, "a", encoding="utf-8") as f:
+            for line in new_lines:
+                f.write(line + "\n")
+
+        # Enforce max_entries only if a positive limit is configured
+        if max_entries and max_entries > 0:
+            with open(buffer_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            if len(lines) > max_entries:
+                lines = lines[-max_entries:]
+                with open(buffer_path, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+    except OSError as e:
+        _log_failure(f"Failed to buffer InfluxDB lines locally: {e!r}", logger)
+
+
+def _write_sample_influx(
+    sample: Dict[str, Any],
+    influx_cfg: Dict[str, Any],
+    logger: Optional[logging.Logger],
+) -> None:
+    """
+    Write a sample to InfluxDB, with local buffering if the database is unavailable.
+
+    Strategy:
+    - Build a line protocol record for the current sample.
+    - If a buffer file exists, try to send buffered lines + current line together.
+    - On success, clear the buffer file.
+    - On failure, append the current line to the buffer file.
+    """
+    line = _format_influx_line(
+        sample,
+        measurement=influx_cfg["measurement"],
+        tags=influx_cfg["tags"],
+    )
+    if line is None:
+        return
+
+    buffer_path = influx_cfg["buffer_path"]
+    max_entries = influx_cfg["max_entries"]
+    write_url = influx_cfg["write_url"]
+    token = influx_cfg["token"]
+
+    # Collect buffered lines if any
+    buffered_lines: List[str] = []
+    if os.path.exists(buffer_path):
+        try:
+            with open(buffer_path, "r", encoding="utf-8") as f:
+                buffered_lines = [ln.strip() for ln in f if ln.strip()]
+        except OSError as e:
+            _log_failure(f"Failed to read InfluxDB buffer file: {e!r}", logger)
+            buffered_lines = []
+
+    all_lines = buffered_lines + [line]
+
+    if _send_influx_lines(all_lines, write_url, token, logger):
+        # Success: clear buffer file if it existed
+        if os.path.exists(buffer_path):
+            try:
+                os.remove(buffer_path)
+            except OSError:
+                # Non-fatal; file will be retried next time if not removed
+                pass
+    else:
+        # Failure: buffer the current line; keep existing buffered entries
+        _buffer_influx_lines(buffer_path, max_entries, [line], logger)
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -90,8 +367,8 @@ def parse_args() -> argparse.Namespace:
         "-i",
         "--interval",
         type=float,
-        default=10.0,
-        help="Sampling interval in seconds (default: 10.0)",
+        default=60.0,
+        help="Sampling interval in seconds (default: 60.0)",
     )
     parser.add_argument(
         "-o",
@@ -120,6 +397,11 @@ def parse_args() -> argparse.Namespace:
             "Enable verbose debugging of microphone/noise readings. "
             "Prints raw values/profiles from enviroplus.noise to stderr."
         ),
+    )
+    parser.add_argument(
+        "--oneshot",
+        action="store_true",
+        help="Capture a single sample and exit (suitable for systemd/cron use).",
     )
     return parser.parse_args()
 
@@ -582,58 +864,187 @@ def print_sample_table(sample: Dict[str, Any]) -> None:
 
 def main() -> None:
     args = parse_args()
+    cfg = load_enviro_config()
+    syslog_logger = build_syslog_logger(cfg)
+
+    # Derive effective settings: CLI > config > built-in defaults
+
+    # Interval (seconds)
+    interval = float(args.interval)
+    try:
+        cfg_interval = cfg.getfloat("interval", fallback=None)
+    except ValueError:
+        cfg_interval = None
+    if cfg_interval is not None and interval == 60.0:
+        interval = cfg_interval
+
+    if interval <= 0:
+        raise ValueError("Sampling interval must be positive")
+
+    # Output CSV path
+    output = args.output
+    cfg_output = cfg.get("output", fallback=None)
+    if cfg_output and output == "enviro_log.csv":
+        output = cfg_output
+
+    # Booleans: include_pm, echo, debug_noise, oneshot
+    cfg_include_pm = cfg.getboolean("include_pm", fallback=None)
+    if cfg_include_pm is None:
+        include_pm = args.include_pm
+    else:
+        include_pm = args.include_pm or cfg_include_pm
+
+    cfg_echo = cfg.getboolean("echo", fallback=None)
+    if cfg_echo is None:
+        echo = args.echo
+    else:
+        echo = args.echo or cfg_echo
+
+    cfg_debug_noise = cfg.getboolean("debug_noise", fallback=None)
+    if cfg_debug_noise is None:
+        debug_noise = args.debug_noise
+    else:
+        debug_noise = args.debug_noise or cfg_debug_noise
+
+    cfg_oneshot = cfg.getboolean("oneshot", fallback=None)
+    if cfg_oneshot is None:
+        oneshot = args.oneshot
+    else:
+        oneshot = args.oneshot or cfg_oneshot
+
+    # Preflight behaviour: always / once / never
+    preflight_mode = cfg.get("preflight_mode", fallback="always").strip().lower()
+    preflight_marker = cfg.get("preflight_marker", fallback=".enviro_preflight_ok")
+    here = os.path.abspath(os.path.dirname(__file__))
+    preflight_marker_path = os.path.join(here, preflight_marker)
+
+    # InfluxDB configuration
+    influx_enabled = cfg.getboolean("influx_enabled", fallback=False)
+    influx_cfg: Optional[Dict[str, Any]] = None
+    if influx_enabled:
+        influx_write_url = cfg.get(
+            "influx_write_url", fallback="http://localhost:8086"
+        )
+        token_cfg = cfg.get("influx_token", fallback="").strip()
+        token_env = os.environ.get("INFLUX_TOKEN", "").strip()
+        influx_token = token_cfg or token_env
+        influx_measurement = cfg.get("influx_measurement", fallback="enviro")
+        influx_tags_str = cfg.get("influx_tags", fallback="")
+        influx_tags = _parse_influx_tags(influx_tags_str)
+        buffer_rel = cfg.get(
+            "influx_buffer_path", fallback="enviro_influx_buffer.txt"
+        )
+        buffer_path = os.path.join(here, buffer_rel)
+        try:
+            max_entries = cfg.getint("influx_max_buffer_entries", fallback=10000)
+        except ValueError:
+            max_entries = 10000
+        influx_cfg = {
+            "write_url": influx_write_url,
+            "token": influx_token,
+            "measurement": influx_measurement,
+            "tags": influx_tags,
+            "buffer_path": buffer_path,
+            "max_entries": max_entries,
+        }
+
+    if preflight_mode == "never":
+        need_preflight = False
+    elif preflight_mode == "once":
+        need_preflight = not os.path.exists(preflight_marker_path)
+    else:
+        # Default to 'always' for safety if unknown value
+        need_preflight = True
 
     try:
         ensure_i2c_available()
     except RuntimeError as e:
-        print(e)
+        _log_failure(str(e), syslog_logger)
         sys.exit(1)
 
     try:
-        bme280, ltr, gas_sensor, pms, noise_sensor = init_sensors(args.include_pm)
-        preflight_sensors(
-            bme280,
-            ltr,
-            gas_sensor,
-            pms,
-            noise_sensor,
-            include_pm=args.include_pm,
-        )
+        bme280, ltr, gas_sensor, pms, noise_sensor = init_sensors(include_pm)
+        if need_preflight:
+            preflight_sensors(
+                bme280,
+                ltr,
+                gas_sensor,
+                pms,
+                noise_sensor,
+                include_pm=include_pm,
+            )
+            if preflight_mode == "once":
+                # Write a simple marker so subsequent runs can skip full preflight
+                try:
+                    with open(preflight_marker_path, "w") as f:
+                        f.write(current_iso_timestamp())
+                except OSError:
+                    # Non-fatal: continue even if we cannot persist the marker
+                    pass
     except RuntimeError as e:
         # Provide a clear message for PMS5003 / --include-pm, preflight failures and
         # any other sensor initialisation problems.
-        print(e)
+        _log_failure(str(e), syslog_logger)
         sys.exit(1)
-    fh, writer = open_log_file(args.output)
-
-    interval = float(args.interval)
-    if interval <= 0:
-        raise ValueError("Sampling interval must be positive")
-
-    next_time = time.time()
+    fh, writer = open_log_file(output)
 
     try:
-        while True:
-            next_time += interval
+        if oneshot:
+            # Single-sample mode (for systemd/cron/one-off usage)
             sample = read_all_sensors(
                 bme280,
                 ltr,
                 gas_sensor,
                 pms,
                 noise_sensor,
-                debug_noise=args.debug_noise,
+                debug_noise=debug_noise,
             )
+
+            if sample.get("error") and syslog_logger is not None:
+                msg = f"Enviro sample errors: {sample['error']}"
+                syslog_logger.error(msg)
+
             write_sample(writer, sample, fh)
 
-            if args.echo:
-                print_sample_table(sample)
+            if influx_cfg is not None:
+                _write_sample_influx(sample, influx_cfg, syslog_logger)
 
-            sleep_time = next_time - time.time()
-            if sleep_time > 0:
-                time.sleep(sleep_time)
-            else:
-                # If we're behind schedule, reset baseline to now
-                next_time = time.time()
+            if echo:
+                print_sample_table(sample)
+        else:
+            # Continuous sampling mode
+            next_time = time.time()
+            while True:
+                next_time += interval
+                sample = read_all_sensors(
+                    bme280,
+                    ltr,
+                    gas_sensor,
+                    pms,
+                    noise_sensor,
+                    debug_noise=debug_noise,
+                )
+
+                # If any sensor reported an error for this sample, mirror it to syslog.
+                if sample.get("error"):
+                    msg = f"Enviro sample errors: {sample['error']}"
+                    if syslog_logger is not None:
+                        syslog_logger.error(msg)
+
+                write_sample(writer, sample, fh)
+
+                if influx_cfg is not None:
+                    _write_sample_influx(sample, influx_cfg, syslog_logger)
+
+                if echo:
+                    print_sample_table(sample)
+
+                sleep_time = next_time - time.time()
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+                else:
+                    # If we're behind schedule, reset baseline to now
+                    next_time = time.time()
     except KeyboardInterrupt:
         # Graceful shutdown on Ctrl+C
         pass

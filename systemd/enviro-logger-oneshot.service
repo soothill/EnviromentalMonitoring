@@ -1,0 +1,20 @@
+[Unit]
+Description=Enviro+ logger one-shot sample
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=darren
+Group=darren
+WorkingDirectory=/home/darren/EnviromentalMonitoring
+# Ensure full preflight runs on first systemd invocation by clearing any old marker
+ExecStartPre=/bin/rm -f /home/darren/EnviromentalMonitoring/.enviro_preflight_ok
+# Use the virtualenv Python created by `make install`
+ExecStart=/home/darren/EnviromentalMonitoring/.venv/bin/python /home/darren/EnviromentalMonitoring/enviro_logger.py --oneshot
+
+# Inherit environment (PATH, etc.) from the user session where reasonable.
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

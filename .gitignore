@@ -8,4 +8,8 @@ __pycache__/
 # Ignore default log file produced by enviro_logger.py
 enviro_log.csv
 
+# Local configuration override (enviro_config.ini) is not tracked; copy from
+# enviro_config.sample.ini and edit locally.
+enviro_config.ini
+
 # You can add other local-only files or logs below

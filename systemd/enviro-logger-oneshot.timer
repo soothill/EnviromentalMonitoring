@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Enviro+ logger one-shot sample every 5 minutes
+
+[Timer]
+# Start 1 minute after boot, then every 5 minutes
+OnBootSec=1min
+OnUnitActiveSec=5min
+Unit=enviro-logger-oneshot.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

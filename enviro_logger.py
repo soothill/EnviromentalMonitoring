@@ -403,6 +403,14 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Capture a single sample and exit (suitable for systemd/cron use).",
     )
+    parser.add_argument(
+        "--test-influx",
+        action="store_true",
+        help=(
+            "Test InfluxDB connectivity using the configured settings. "
+            "Sends a single test point and exits with success/failure."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -947,6 +955,29 @@ def main() -> None:
             "buffer_path": buffer_path,
             "max_entries": max_entries,
         }
+
+    # InfluxDB test mode: verify connectivity and exit
+    if getattr(args, "test_influx", False):
+        if influx_cfg is None:
+            _log_failure(
+                "InfluxDB test requested, but influx_enabled is false in config.",
+                syslog_logger,
+            )
+            sys.exit(1)
+        test_sample: Dict[str, Any] = {
+            "timestamp": current_iso_timestamp(),
+            "test_value": 1.0,
+        }
+        if _write_sample_influx(test_sample, influx_cfg, syslog_logger):
+            print("InfluxDB test write succeeded.")
+            sys.exit(0)
+        else:
+            _log_failure(
+                "InfluxDB test write failed; sample buffered locally. "
+                "Check InfluxDB URL, token, and network.",
+                syslog_logger,
+            )
+            sys.exit(1)
 
     if preflight_mode == "never":
         need_preflight = False

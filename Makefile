@@ -19,7 +19,7 @@ CONFIG_TXT ?= /boot/firmware/config.txt
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install install-system install-python run configure-pi install-systemd
+.PHONY: help install install-system install-python run configure-pi install-systemd test-influx
 
 help:
 	@echo "Enviro+ Environment Logger - Makefile Help"
@@ -42,6 +42,7 @@ help:
 	@echo "  configure-pi           Configure Raspberry Pi: enable I2C, SPI, serial (PMS5003), add dtoverlay"
 	@echo "  install-systemd        Install and enable systemd oneshot service + timer (5 min interval)"
 	@echo "  run                    Run enviro_logger.py (honours ARGS variable)"
+	@echo "  test-influx            Test InfluxDB connectivity using current config (no CSV write)"
 	@echo ""
 	@echo "Options (enviro_logger.py CLI):"
 	@echo "  -i, --interval FLOAT   Sampling interval in seconds (default: 10.0)"
@@ -199,4 +200,16 @@ run:
 		echo "No .venv found, using system $(PYTHON)"; \
 		echo "Command: $(PYTHON) $(SCRIPT) $(ARGS)"; \
 		$(PYTHON) $(SCRIPT) $(ARGS); \
+	fi
+
+test-influx:
+	@echo "Testing InfluxDB connectivity using current config..."
+	@if [ -x .venv/bin/python ]; then \
+		echo "Using virtual environment at .venv"; \
+		echo "Command: .venv/bin/python $(SCRIPT) --test-influx"; \
+		.venv/bin/python $(SCRIPT) --test-influx; \
+	else \
+		echo "No .venv found, using system $(PYTHON)"; \
+		echo "Command: $(PYTHON) $(SCRIPT) --test-influx"; \
+		$(PYTHON) $(SCRIPT) --test-influx; \
 	fi

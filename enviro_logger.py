@@ -227,13 +227,18 @@ def _format_influx_line(
 
     line += " " + ",".join(field_parts)
 
-    # Timestamp (nanoseconds since epoch), if available
+    # Timestamp (seconds since epoch), if available
+    #
+    # IMPORTANT: We convert the ISO-8601 timestamp to whole seconds so that it
+    # matches precision=s in the InfluxDB write URL. This ensures that when
+    # buffered entries are replayed, they retain the original sample time in
+    # seconds, and remain within the valid range for precision=s.
     ts_str = sample.get("timestamp")
     if ts_str:
         try:
             dt_obj = dt.datetime.fromisoformat(ts_str)
-            epoch_ns = int(dt_obj.timestamp() * 1_000_000_000)
-            line += f" {epoch_ns}"
+            epoch_s = int(dt_obj.timestamp())
+            line += f" {epoch_s}"
         except Exception:
             # If parsing fails, let InfluxDB assign server-side time
             pass
@@ -266,6 +271,18 @@ def _send_influx_lines(
             msg = f"InfluxDB write failed with HTTP status {status}"
             _log_failure(msg, logger)
             return False
+    except urllib.error.HTTPError as e:
+        # HTTPError (subclass of URLError) may include a response body from InfluxDB
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            err_body = ""
+        msg = (
+            f"InfluxDB write error: HTTP {e.code} {e.reason}; "
+            f"response body={err_body!r}"
+        )
+        _log_failure(msg, logger)
+        return False
     except urllib.error.URLError as e:
         _log_failure(f"InfluxDB write error: {e!r}", logger)
         return False
@@ -928,33 +945,27 @@ def main() -> None:
 
     # InfluxDB configuration
     influx_enabled = cfg.getboolean("influx_enabled", fallback=False)
-    influx_cfg: Optional[Dict[str, Any]] = None
-    if influx_enabled:
-        influx_write_url = cfg.get(
-            "influx_write_url", fallback="http://localhost:8086"
-        )
-        token_cfg = cfg.get("influx_token", fallback="").strip()
-        token_env = os.environ.get("INFLUX_TOKEN", "").strip()
-        influx_token = token_cfg or token_env
-        influx_measurement = cfg.get("influx_measurement", fallback="enviro")
-        influx_tags_str = cfg.get("influx_tags", fallback="")
-        influx_tags = _parse_influx_tags(influx_tags_str)
-        buffer_rel = cfg.get(
-            "influx_buffer_path", fallback="enviro_influx_buffer.txt"
-        )
-        buffer_path = os.path.join(here, buffer_rel)
-        try:
-            max_entries = cfg.getint("influx_max_buffer_entries", fallback=10000)
-        except ValueError:
-            max_entries = 10000
-        influx_cfg = {
-            "write_url": influx_write_url,
-            "token": influx_token,
-            "measurement": influx_measurement,
-            "tags": influx_tags,
-            "buffer_path": buffer_path,
-            "max_entries": max_entries,
-        }
+    influx_write_url = cfg.get("influx_write_url", fallback="http://localhost:8086")
+    token_cfg = cfg.get("influx_token", fallback="").strip()
+    token_env = os.environ.get("INFLUX_TOKEN", "").strip()
+    influx_token = token_cfg or token_env
+    influx_measurement = cfg.get("influx_measurement", fallback="enviro")
+    influx_tags_str = cfg.get("influx_tags", fallback="")
+    influx_tags = _parse_influx_tags(influx_tags_str)
+    buffer_rel = cfg.get("influx_buffer_path", fallback="enviro_influx_buffer.txt")
+    buffer_path = os.path.join(here, buffer_rel)
+    try:
+        max_entries = cfg.getint("influx_max_buffer_entries", fallback=10000)
+    except ValueError:
+        max_entries = 10000
+    influx_cfg: Dict[str, Any] = {
+        "write_url": influx_write_url,
+        "token": influx_token,
+        "measurement": influx_measurement,
+        "tags": influx_tags,
+        "buffer_path": buffer_path,
+        "max_entries": max_entries,
+    }
 
     # InfluxDB test mode: verify connectivity and exit
     if getattr(args, "test_influx", False):
@@ -964,8 +975,16 @@ def main() -> None:
                 "proceeding with test using current Influx settings.",
                 syslog_logger,
             )
+        # Print effective InfluxDB config (without revealing the token value)
+        print(
+            f"InfluxDB test config: url={influx_write_url!r}, "
+            f"measurement={influx_measurement!r}, "
+            f"tags={influx_tags}, "
+            f"token={'set' if influx_token else 'not set'}"
+        )
         test_sample: Dict[str, Any] = {
-            "timestamp": current_iso_timestamp(),
+            # No explicit timestamp: let InfluxDB assign server-side time to avoid
+            # precision mismatches (e.g. precision=s URL vs ns timestamps).
             "test_value": 1.0,
         }
         line = _format_influx_line(
@@ -976,12 +995,15 @@ def main() -> None:
         if line is None:
             print("InfluxDB test: nothing to send (no numeric fields).")
             sys.exit(0)
+        # Show the exact line protocol being sent, for debugging 400 errors, etc.
+        print(f"InfluxDB test line protocol: {line!r}")
         if _send_influx_lines([line], influx_write_url, influx_token, syslog_logger):
             print("InfluxDB test write succeeded.")
             sys.exit(0)
         else:
             _log_failure(
-                "InfluxDB test write failed. Check InfluxDB URL, token, and network.",
+                f"InfluxDB test write failed. URL={influx_write_url!r}. "
+                "Check InfluxDB URL, token, and network.",
                 syslog_logger,
             )
             sys.exit(1)

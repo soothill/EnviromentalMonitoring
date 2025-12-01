@@ -1,0 +1,6 @@
+--2025-11-30 17:32:52--  http://influxdb:8086/api/v2/write?org=soothill
+Resolving influxdb (influxdb)... 10.10.100.67
+Connecting to influxdb (influxdb)|10.10.100.67|:8086... connected.
+HTTP request sent, awaiting response... 401 Unauthorized
+
+Username/Password Authentication Failed.
